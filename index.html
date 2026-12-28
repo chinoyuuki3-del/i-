@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AF-WALKER | Pixel USB</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0a1218;color:#e0edf0;font:16px system-ui,sans-serif}main{max-width:520px;margin:auto;padding:22px 16px 40px}header{display:flex;align-items:center;justify-content:space-between;gap:10px}h1{font-size:25px;margin:4px 0}small,p{color:#a1b9bf;line-height:1.5}section{background:#14232a;border:1px solid #29434c;border-radius:17px;margin:15px 0;padding:16px}button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:14px;color:#eaffff;background:#28454d;min-height:50px;touch-action:manipulation}button:disabled{opacity:.35}button.primary{background:#94efcf;color:#12352d}.wide{width:100%}.row{display:flex;gap:8px}.row button{flex:1}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0}.pad button{min-height:60px}.stop{background:#ae3c41;color:white}.metric{font-size:42px;font-weight:700;letter-spacing:-2px}.status{color:#94efcf;font-size:14px}label{display:flex;align-items:flex-start;gap:9px;line-height:1.5}input{width:21px;height:21px;flex-shrink:0}pre{height:120px;overflow:auto;white-space:pre-wrap;color:#bce4db;font-size:12px}h2{font-size:16px;margin:0 0 10px}#warning{color:#ffd28a} 
+</style>
+<main><header><div><small>AF-WALKER / PIXEL USB</small><h1>ロボット操作</h1></div><span class="status" id="status">未接続</span></header>
+<section><div class="row"><button class="primary" id="connect">USB 接続</button><button id="disconnect" disabled>切断</button></div><p id="warning">USBデータ通信対応ケーブルでPicoを接続してください。</p></section>
+<section><h2>前方の距離</h2><div class="metric" id="distance">—</div><small id="motion">停止中</small></section>
+<section><h2>移動</h2><label><input type="checkbox" id="approve">床の上で周囲・後方・ケーブルに問題がなく、すぐ停止できることを確認した</label>
+<div class="pad"><span></span><button data-cmd="F">↑ 前</button><span></span><button data-cmd="L">← 左</button><button class="stop" id="stop">STOP</button><button data-cmd="R">右 →</button><span></span><button data-cmd="B">↓ 後</button><span></span></div><button class="primary wide" data-cmd="AUTO">自動前進（最大30秒）</button><p>手動は1回ずつ。自動は超音波センサー必須、25cm未満・測距失敗・通信切断で停止します。障害物の回避旋回は行いません。</p></section>
+<section><h2>USB通信ログ</h2><pre id="log"></pre></section></main>
+<script>
+'use strict';
+const $ = id=>document.getElementById(id);
+const enc=new TextEncoder(), dec=new TextDecoder();
+let dev=null, ready=false, epIn,epOut,comm,live=false,working=false,dist=-1,lastDist=0,mode='STOP',queue=Promise.resolve(),partial='',epoch=0,pingPending=false;
+function log(s){const el=$('log');el.textContent=(el.textContent+s+'\n').slice(-4000);el.scrollTop=el.scrollHeight}
+function update(){
+  const valid=dist>=25 && Date.now()-lastDist<800;
+  document.querySelectorAll('[data-cmd]').forEach(b=>b.disabled=!live||!ready||!$('approve').checked||mode!=='STOP'||(b.dataset.cmd==='AUTO'&&!valid));
+  $('disconnect').disabled=!dev;
+  $('connect').disabled=working||!!dev;
+  $('stop').disabled=!live;
+}
+function send(s){
+ const d=dev, e=epoch;
+ queue=queue.catch(()=>{}).then(async()=>{
+  if(!d||!live||epoch!==e) return;
+  const r=await d.transferOut(epOut,enc.encode(s+'\n'));
+  if(r.status!=='ok') throw Error('USB送信失敗: '+r.status);
+  if(s!=='PING')log('TX '+s);
+ }).catch(e=>{log(String(e));if(d===dev&&live)lost('USB送信失敗');});
+ return queue;
+}
+function receive(s){
+ if(!s.startsWith('DIST '))log('RX '+s);
+ if(s==='READY AF-WALKER PIXEL 1'){ready=true;$('status').textContent='Pico接続済み';$('warning').textContent='通信OK。安全確認後に操作してください。';}
+ else if(s.startsWith('DIST ')){dist=Number(s.slice(5));lastDist=Date.now();$('distance').textContent=Number.isFinite(dist)&&dist>=0?dist+' cm':'測距不可';}
+ else if(s.startsWith('STATE ')){mode=s.split(' ')[1];$('motion').textContent=mode==='STOP'?'停止中':mode==='AUTO'?'自動前進中':'移動中';}
+ update();
+}
+async function readLoop(d,e){
+ try{while(live&&dev===d&&epoch===e){
+  const r=await d.transferIn(epIn,64);
+  if(!live||dev!==d||epoch!==e)break;
+  if(r.status!=='ok')throw Error(r.status);
+  partial+=dec.decode(r.data,{stream:true});
+  let lines=partial.split(/\r?\n/);partial=lines.pop();if(partial.length>4096)partial='';
+  lines.forEach(s=>receive(s.trim()));
+ }}catch(err){if(live&&dev===d&&epoch===e)lost('USB受信失敗: '+err);}
+}
+async function lost(msg){
+ const d=dev;live=false;ready=false;dev=null;epoch++;mode='STOP';dist=-1;lastDist=0;$('approve').checked=false;
+ $('status').textContent='未接続';$('distance').textContent='—';$('motion').textContent='通信停止';$('warning').textContent=msg;update();
+ if(d)try{await d.close()}catch{}
+}
+$('connect').onclick=async()=>{
+ if(!isSecureContext||!navigator.usb){$('warning').textContent='WebUSBが利用できません。PixelのChromeでHTTPS版を開いてください。';return}
+ working=true;update();
+ try{
+  dev=await navigator.usb.requestDevice({filters:[{vendorId:0x2e8a}]});
+  await dev.open();if(!dev.configuration)await dev.selectConfiguration(1);
+  const ints=dev.configuration.interfaces;
+  const control=ints.find(i=>i.alternates.some(a=>a.interfaceClass===2&&a.interfaceSubclass===2));
+  const data=ints.find(i=>i.alternates.some(a=>a.interfaceClass===10&&a.endpoints.some(e=>e.direction==='in'&&e.type==='bulk')&&a.endpoints.some(e=>e.direction==='out'&&e.type==='bulk')));
+  if(!control||!data)throw Error('CDCシリアルがありません。通常のMicroPythonを確認してください。');
+  const ca=control.alternates.find(a=>a.interfaceClass===2&&a.interfaceSubclass===2);
+  const da=data.alternates.find(a=>a.interfaceClass===10&&a.endpoints.some(e=>e.direction==='in'&&e.type==='bulk')&&a.endpoints.some(e=>e.direction==='out'&&e.type==='bulk'));
+  comm=control.interfaceNumber;
+  await dev.claimInterface(comm);if(control.alternate.alternateSetting!==ca.alternateSetting)await dev.selectAlternateInterface(comm,ca.alternateSetting);
+  await dev.claimInterface(data.interfaceNumber);if(data.alternate.alternateSetting!==da.alternateSetting)await dev.selectAlternateInterface(data.interfaceNumber,da.alternateSetting);
+  epIn=da.endpoints.find(e=>e.direction==='in'&&e.type==='bulk').endpointNumber;epOut=da.endpoints.find(e=>e.direction==='out'&&e.type==='bulk').endpointNumber;
+  let r=await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:comm},new Uint8Array([0,194,1,0,0,0,8]));
+  if(r.status!=='ok')throw Error('CDC line coding: '+r.status);
+  r=await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:3,index:comm});if(r.status!=='ok')throw Error('CDC DTR: '+r.status);
+  live=true;ready=false;mode='STOP';epoch++;partial='';queue=Promise.resolve();
+  $('status').textContent='確認中';$('warning').textContent='Picoプログラムの応答を待っています。';
+  readLoop(dev,epoch);send('HELLO');
+  const e=epoch;setTimeout(()=>{if(live&&e===epoch&&!ready)$('warning').textContent='USBは開きましたがPicoの応答がありません。指定のmain.pyを保存し再起動してください。'},3000);
+ }catch(e){await lost('接続失敗: '+e.message);log(String(e));}
+ finally{working=false;update();}
+};
+$('approve').onchange=update;
+document.querySelectorAll('[data-cmd]').forEach(b=>b.onclick=()=>{
+ if(b.disabled)return;$('approve').checked=false;mode='WAIT';update();send(b.dataset.cmd);
+});
+function stop(){ $('approve').checked=false; if(live)send('STOP');update();}
+$('stop').onclick=stop;
+$('disconnect').onclick=async()=>{stop();await Promise.race([queue,new Promise(r=>setTimeout(r,200))]);await lost('切断しました。');};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
+window.addEventListener('pagehide',stop);
+if(navigator.usb)navigator.usb.addEventListener('disconnect',e=>{if(e.device===dev)lost('USBが抜けました。');});
+setInterval(()=>{if(live&&ready&&!document.hidden&&!pingPending){pingPending=true;send('PING').finally(()=>{pingPending=false;});}update();},200);
+update();
+</script></html>
