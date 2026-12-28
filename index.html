@@ -1,27 +1,46 @@
 <!doctype html>
 <html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AF-WALKER | Pixel USB</title>
+<title>AF-WALKER | Pixel AI</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#0a1218;color:#e0edf0;font:16px system-ui,sans-serif}main{max-width:520px;margin:auto;padding:22px 16px 40px}header{display:flex;align-items:center;justify-content:space-between;gap:10px}h1{font-size:25px;margin:4px 0}small,p{color:#a1b9bf;line-height:1.5}section{background:#14232a;border:1px solid #29434c;border-radius:17px;margin:15px 0;padding:16px}button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:14px;color:#eaffff;background:#28454d;min-height:50px;touch-action:manipulation}button:disabled{opacity:.35}button.primary{background:#94efcf;color:#12352d}.wide{width:100%}.row{display:flex;gap:8px}.row button{flex:1}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0}.pad button{min-height:60px}.stop{background:#ae3c41;color:white}.metric{font-size:42px;font-weight:700;letter-spacing:-2px}.status{color:#94efcf;font-size:14px}label{display:flex;align-items:flex-start;gap:9px;line-height:1.5}input{width:21px;height:21px;flex-shrink:0}pre{height:120px;overflow:auto;white-space:pre-wrap;color:#bce4db;font-size:12px}h2{font-size:16px;margin:0 0 10px}#warning{color:#ffd28a} 
+
+.hero{position:relative;text-align:center;padding:18px 16px 16px;background:linear-gradient(160deg,#16333a,#111e27 70%);overflow:hidden}
+.face-frame{margin:4px auto 14px;border:2px solid #345b63;border-radius:25px;background:#07191c;width:100%;max-width:310px;height:160px;display:grid;place-items:center;box-shadow:inset 0 0 36px #163d3b}
+#face{width:224px;height:112px;image-rendering:pixelated;max-width:95%;filter:drop-shadow(0 0 8px #94efcf44)}
+#face-state{font-weight:700;letter-spacing:.04em;color:#b9f6e2;margin:0 0 5px}
+#face-detail{font-size:13px;color:#a1b9bf;margin:0;min-height:20px}
+.chat{display:flex;flex-direction:column;gap:9px;max-height:270px;overflow:auto;padding:4px 0}
+.bubble{white-space:pre-wrap;overflow-wrap:anywhere;border-radius:13px;padding:10px 12px;max-width:92%;background:#213a42;line-height:1.55;font-size:14px}
+.bubble.user{align-self:flex-end;background:#2c594f;color:#ecfff7}
+.bubble.error{background:#423431;color:#ffd28a}
+textarea{width:100%;resize:vertical;min-height:74px;background:#0d1d23;color:#e0edf0;font:inherit;border:1px solid #39555c;border-radius:12px;padding:10px;margin:10px 0 8px}
+.ai-note{font-size:12px;margin-bottom:0}#ai-state{font-size:12px;color:#a1b9bf}#read-aloud{flex:0 0 auto}
+@media(prefers-reduced-motion:reduce){#face{filter:none}}
 </style>
-<main><header><div><small>AF-WALKER / PIXEL USB</small><h1>ロボット操作</h1></div><span class="status" id="status">未接続</span></header>
+<main><header><div><small>AF-WALKER / PIXEL USB</small><h1>AF-WALKER AI</h1></div><span class="status" id="status">未接続</span></header>
+<section class="hero"><div class="face-frame"><canvas id="face" width="32" height="16" role="img" aria-label="ロボットの状態を表示するドット絵"></canvas></div><div id="face-state">待機中</div><p id="face-detail">USB接続を待っています</p></section>
 <section><div class="row"><button class="primary" id="connect">USB 接続</button><button id="disconnect" disabled>切断</button></div><p id="warning">USBデータ通信対応ケーブルでPicoを接続してください。</p></section>
 <section><h2>前方の距離</h2><div class="metric" id="distance">—</div><small id="motion">停止中</small></section>
 <section><h2>移動</h2><label><input type="checkbox" id="approve">床の上で周囲・後方・ケーブルに問題がなく、すぐ停止できることを確認した</label>
 <div class="pad"><span></span><button data-cmd="F">↑ 前</button><span></span><button data-cmd="L">← 左</button><button class="stop" id="stop">STOP</button><button data-cmd="R">右 →</button><span></span><button data-cmd="B">↓ 後</button><span></span></div><button class="primary wide" data-cmd="AUTO">自動前進（最大30秒）</button><p>手動は1回ずつ。自動は超音波センサー必須、25cm未満・測距失敗・通信切断で停止します。障害物の回避旋回は行いません。</p></section>
+<section id="ai-panel"><h2>AIチャット <small>Gemini / Puter.js</small></h2><div class="chat" id="chat" aria-live="polite"><div class="bubble">質問を入力するとオンラインAIに送信できます。USB接続なしでも使えます。</div></div><textarea id="question" maxlength="1000" placeholder="質問やロボットの相談を入力" aria-label="AIへの質問"></textarea><div class="row"><button class="primary" id="ask">AIに質問</button><button id="read-aloud" disabled>読み上げ</button></div><button class="wide" id="ai-login" hidden>AIログイン</button><p id="ai-state" role="status">待機中・AI通信なし</p><p class="ai-note">送信時だけPuter経由でGeminiに質問と現在の接続・距離状態を送ります。ログインや利用上限がある場合があります。料金や支払いを要求されたら中止してください。AIは移動命令を実行しません。</p></section>
 <section><h2>USB通信ログ</h2><pre id="log"></pre></section></main>
 <script>
 'use strict';
 const $ = id=>document.getElementById(id);
 const enc=new TextEncoder(), dec=new TextDecoder();
 let dev=null, ready=false, epIn,epOut,comm,live=false,working=false,dist=-1,lastDist=0,mode='STOP',queue=Promise.resolve(),partial='',epoch=0,pingPending=false;
+let aiBusy=false, aiSpeaking=false, lastAnswer='', aiHistory=[], sdkPromise=null, aiFault=false;
 function log(s){const el=$('log');el.textContent=(el.textContent+s+'\n').slice(-4000);el.scrollTop=el.scrollHeight}
 function update(){
   const valid=dist>=25 && Date.now()-lastDist<800;
-  document.querySelectorAll('[data-cmd]').forEach(b=>b.disabled=!live||!ready||!$('approve').checked||mode!=='STOP'||(b.dataset.cmd==='AUTO'&&!valid));
+  document.querySelectorAll('[data-cmd]').forEach(b=>b.disabled=aiBusy||!live||!ready||!$('approve').checked||mode!=='STOP'||(b.dataset.cmd==='AUTO'&&!valid));
   $('disconnect').disabled=!dev;
-  $('connect').disabled=working||!!dev;
+  $('connect').disabled=working||!!dev||aiBusy;
   $('stop').disabled=!live;
+  $('ask').disabled=aiBusy||working||mode!=='STOP'||!$('question').value.trim();
+  $('ai-login').disabled=aiBusy||working||mode!=='STOP';
+  drawFace();
 }
 function send(s){
  const d=dev, e=epoch;
@@ -91,6 +110,90 @@ $('disconnect').onclick=async()=>{stop();await Promise.race([queue,new Promise(r
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
 window.addEventListener('pagehide',stop);
 if(navigator.usb)navigator.usb.addEventListener('disconnect',e=>{if(e.device===dev)lost('USBが抜けました。');});
+
+function drawFace(){
+ const c=$('face'), ctx=c.getContext('2d'), t=Date.now();
+ let state='idle',title='待機中',detail='USB接続を待っています';
+ if(mode!=='STOP'){state='move';title='移動中';detail='STOPで停止できます';}
+ else if(aiBusy){state='think';title='AIが回答を作成中';detail='Geminiへ送信中';}
+ else if(aiSpeaking){state='talk';title='読み上げ中';detail='音声出力';}
+ else if(aiFault){state='warn';title='AI通信エラー';detail='AIチャットの表示を確認してください';}
+ else if(live&&ready){
+  if(dist<0||t-lastDist>=800){state='warn';title='測距不可';detail='センサー未接続・測距失敗';}
+  else if(dist<25){state='warn';title='障害物を検知';detail=dist+' cm / 自動前進停止';}
+  else {state='ready';title='接続済み・停止中';detail=dist+' cm / 操作できます';}
+ }else if(working||live){state='think';title='接続を確認中';detail='Picoの応答を待っています';}
+ const ink=state==='warn'?'#ffcc84':state==='think'?'#a7c5ff':'#9af2d5';
+ ctx.clearRect(0,0,32,16);ctx.fillStyle=ink;
+ const rect=(x,y,w,h)=>ctx.fillRect(x,y,w,h);
+ const blink=state!=='warn'&&state!=='think'&&t%4600<170;
+ if(state==='think'){rect(6,6,5,2);rect(21,6,5,2);let p=Math.floor(t/240)%3;for(let i=0;i<3;i++){ctx.globalAlpha=i===p?1:.28;rect(11+i*4,12,2,2);}ctx.globalAlpha=1;}
+ else if(state==='warn'){rect(6,4,5,1);rect(21,4,5,1);rect(7,6,3,3);rect(22,6,3,3);rect(13,12,6,1);rect(12,13,1,1);rect(19,13,1,1);}
+ else{let delta=state==='move'?1:0;rect(6+delta,4,5,blink?1:5);rect(21+delta,4,5,blink?1:5);
+ if(state==='talk'){let h=Math.floor(t/220)%2?3:1;rect(12,12-h,8,h);}
+ else{rect(12,11,1,1);rect(13,12,6,1);rect(19,11,1,1);}}
+ $('face-state').textContent=title;$('face-detail').textContent=detail;
+}
+function addBubble(text,kind){
+ const d=document.createElement('div');d.className='bubble '+(kind||'');d.textContent=text;$('chat').append(d);
+ while($('chat').children.length>24)$('chat').firstElementChild.remove();
+ $('chat').scrollTop=$('chat').scrollHeight;
+}
+function getSDK(){
+ if(globalThis.puter?.ai)return Promise.resolve(globalThis.puter);
+ if(sdkPromise)return sdkPromise;
+ sdkPromise=new Promise((resolve,reject)=>{
+  const sc=document.createElement('script');sc.src='https://js.puter.com/v2/';sc.async=true;
+  const timeout=setTimeout(()=>{sc.remove();reject(Error('AIライブラリの読み込みタイムアウト'));},15000);
+  sc.onload=()=>{clearTimeout(timeout);globalThis.puter?.ai?resolve(globalThis.puter):reject(Error('AIライブラリを初期化できませんでした'));};
+  sc.onerror=()=>{clearTimeout(timeout);sc.remove();reject(Error('AIライブラリを読み込めませんでした'));};
+  document.head.append(sc);
+ }).catch(e=>{sdkPromise=null;throw e;});return sdkPromise;
+}
+function answerText(r){
+ const v=r?.message?.content??r?.text??(typeof r==='string'?r:null);
+ return typeof v==='string'?v:Array.isArray(v)?v.map(x=>typeof x==='string'?x:x?.text||'').join(''):'';
+}
+$('question').addEventListener('input',update);
+$('ask').onclick=async()=>{
+ if($('ask').disabled)return;
+ const question=$('question').value.trim();if(!question)return;
+ aiBusy=true;aiFault=false;$('approve').checked=false;$('question').value='';addBubble(question,'user');
+ $('ai-state').textContent='Geminiに問い合わせ中…';update();
+ try{
+  const sdk=await getSDK();
+  if(sdk.auth?.isSignedIn&&!sdk.auth.isSignedIn()){
+   $('ai-login').hidden=false;
+   $('question').value=question;
+   $('ai-state').textContent='AIログインが必要です。ログイン後、もう一度送信してください。';
+   return;
+  }
+  const status=live&&ready?'USB接続済み':'USB未接続';
+  const range=dist>=0&&Date.now()-lastDist<800?dist+' cm':'測距できない／不明';
+  const prompt='あなたはAF-WALKERという小型工作ロボットの技術サポート用AIです。日本語で短く親切に答えてください。センサー情報は参考値で、人の識別や周囲の安全を保証できません。モーター操作や実行はできません。危険な操作、不明な配線、個人情報の収集はしないでください。移動を求められても操作画面の安全確認と手動操作を案内してください。';
+  const messages=[{role:'system',content:prompt},...aiHistory.slice(-4),{role:'user',content:'現在の状態: '+status+' / 前方距離: '+range+'。質問: '+question}];
+  const response=await sdk.ai.chat(messages,{model:'gemini-2.5-flash',max_tokens:400});
+  const answer=answerText(response).trim();if(!answer)throw Error('AIの回答が空でした');
+  lastAnswer=answer;addBubble(answer,'');aiHistory.push({role:'user',content:question},{role:'assistant',content:answer});aiHistory=aiHistory.slice(-4);
+  $('read-aloud').disabled=!('speechSynthesis' in window);$('ai-state').textContent='Geminiから回答を受信';
+ }catch(e){aiFault=true;const detail=String(e?.message||e?.error?.message||'AIサービスとの通信に失敗しました');addBubble('AIに接続できませんでした：'+detail.slice(0,240),'error');$('ai-state').textContent='接続エラー。ログイン、通信、利用上限を確認してください。';}
+ finally{aiBusy=false;update();}
+};
+$('ai-login').onclick=async()=>{
+ if($('ai-login').disabled||!globalThis.puter?.auth)return;
+ aiBusy=true;$('approve').checked=false;update();
+ try{await globalThis.puter.auth.signIn();$('ai-login').hidden=true;$('ai-state').textContent='ログイン完了。AIに質問できます。';}
+ catch(e){$('ai-state').textContent='ログインできませんでした。支払いを求められた場合は中止してください。';}
+ finally{aiBusy=false;update();}
+};
+$('read-aloud').onclick=()=>{
+ if(!lastAnswer||!('speechSynthesis' in window))return;
+ if(aiSpeaking){speechSynthesis.cancel();aiSpeaking=false;update();return;}
+ const u=new SpeechSynthesisUtterance(lastAnswer);u.lang='ja-JP';u.rate=1.0;
+ u.onstart=()=>{aiSpeaking=true;update();};u.onend=u.onerror=()=>{aiSpeaking=false;update();};speechSynthesis.speak(u);
+};
+setInterval(drawFace,120);
+
 setInterval(()=>{if(live&&ready&&!document.hidden&&!pingPending){pingPending=true;send('PING').finally(()=>{pingPending=false;});}update();},200);
 update();
 </script></html>
