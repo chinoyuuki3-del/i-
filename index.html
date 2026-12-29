@@ -30,7 +30,7 @@ textarea{width:100%;resize:vertical;min-height:74px;background:#0d1d23;color:#e0
 const $ = id=>document.getElementById(id);
 const enc=new TextEncoder(), dec=new TextDecoder();
 let dev=null, ready=false, epIn,epOut,comm,live=false,working=false,dist=-1,lastDist=0,mode='STOP',queue=Promise.resolve(),partial='',epoch=0,pingPending=false;
-let lastGoodDist=-1,lastGoodAt=0,misses=0;
+let lastGoodDist=-1,lastGoodAt=0,misses=0,closing=false;
 let aiBusy=false, aiSpeaking=false, lastAnswer='', aiHistory=[], sdkPromise=null, aiFault=false;
 function log(s){const el=$('log');el.textContent=(el.textContent+s+'\n').slice(-4000);el.scrollTop=el.scrollHeight}
 function sensorState(t=Date.now()){
@@ -49,8 +49,8 @@ function update(){
   const valid=sensorState()==='valid';
   renderDistance();
   document.querySelectorAll('[data-cmd]').forEach(b=>b.disabled=aiBusy||!live||!ready||!$('approve').checked||mode!=='STOP'||!valid||(['AUTO','F'].includes(b.dataset.cmd)&&dist<25));
-  $('disconnect').disabled=!dev;
-  $('connect').disabled=working||!!dev||aiBusy;
+  $('disconnect').disabled=!dev||working||closing;
+  $('connect').disabled=working||closing||!!dev||aiBusy;
   $('stop').disabled=!live;
   $('ask').disabled=aiBusy||working||mode!=='STOP'||!$('question').value.trim();
   $('ai-login').disabled=aiBusy||working||mode!=='STOP';
@@ -89,35 +89,81 @@ async function readLoop(d,e){
   lines.forEach(s=>receive(s.trim()));
  }}catch(err){if(live&&dev===d&&epoch===e)lost('USB受信失敗: '+err);}
 }
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function closeUsb(d){
+ if(!d)return;
+ if(d.opened){
+  // While closing an active read, close() releases the interfaces together.
+  await d.close();
+ }
+}
 async function lost(msg){
- const d=dev;live=false;ready=false;dev=null;epoch++;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;$('approve').checked=false;
+ const d=dev;
+ if(!d&&closing)return;
+ live=false;ready=false;dev=null;epoch++;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;$('approve').checked=false;
+ closing=!!d;
  $('status').textContent='未接続';$('distance').textContent='—';$('motion').textContent='通信停止';$('warning').textContent=msg;update();
- if(d)try{await d.close()}catch{}
+ try{await closeUsb(d);}
+ catch(e){log('USB解放失敗: '+e.message);$('warning').textContent=msg+' / USBを抜いて挿し直してください。';}
+ finally{closing=false;update();}
+}
+async function claimPort(d,n,label){
+ log('USB '+label+' #'+n+' を確認中');
+ try{await d.claimInterface(n);}
+ catch(e){const err=Error(label+' #'+n+' の取得に失敗: '+e.message);err.name=e.name;err.claimFailed=true;throw err;}
+}
+async function openSerial(d){
+ await d.open();if(!d.configuration)await d.selectConfiguration(1);
+ const ints=d.configuration.interfaces;
+ const control=ints.find(i=>i.alternates.some(a=>a.interfaceClass===2&&a.interfaceSubclass===2));
+ const data=ints.find(i=>i.alternates.some(a=>a.interfaceClass===10&&a.endpoints.some(e=>e.direction==='in'&&e.type==='bulk')&&a.endpoints.some(e=>e.direction==='out'&&e.type==='bulk')));
+ if(!control||!data)throw Error('CDCシリアルがありません。通常のMicroPythonを確認してください。');
+ const ca=control.alternates.find(a=>a.interfaceClass===2&&a.interfaceSubclass===2);
+ const da=data.alternates.find(a=>a.interfaceClass===10&&a.endpoints.some(e=>e.direction==='in'&&e.type==='bulk')&&a.endpoints.some(e=>e.direction==='out'&&e.type==='bulk'));
+ comm=control.interfaceNumber;
+ await claimPort(d,comm,'制御ポート');
+ if(control.alternate.alternateSetting!==ca.alternateSetting)await d.selectAlternateInterface(comm,ca.alternateSetting);
+ await claimPort(d,data.interfaceNumber,'データポート');
+ if(data.alternate.alternateSetting!==da.alternateSetting)await d.selectAlternateInterface(data.interfaceNumber,da.alternateSetting);
+ epIn=da.endpoints.find(e=>e.direction==='in'&&e.type==='bulk').endpointNumber;epOut=da.endpoints.find(e=>e.direction==='out'&&e.type==='bulk').endpointNumber;
+ let r=await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:comm},new Uint8Array([0,194,1,0,0,0,8]));
+ if(r.status!=='ok')throw Error('CDC line coding: '+r.status);
+ r=await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:3,index:comm});if(r.status!=='ok')throw Error('CDC DTR: '+r.status);
+}
+async function openWithRetry(d){
+ for(let n=1;n<=3;n++){
+  if(dev!==d)throw Error('USB接続が中断されました。');
+  $('warning').textContent='USB接続中… ('+n+'/3)';
+  try{
+   await openSerial(d);
+   if(dev!==d)throw Error('USB接続が中断されました。');
+   return;
+  }catch(e){
+   log('接続試行 '+n+': '+e.message);
+   await closeUsb(d);
+   if(!e.claimFailed||e.name!=='NetworkError'||n===3||dev!==d)throw e;
+   $('warning').textContent='USBを解放して再接続しています…';
+   await delay(500*n);
+  }
+ }
 }
 $('connect').onclick=async()=>{
+ if(working||closing||dev)return;
  if(!isSecureContext||!navigator.usb){$('warning').textContent='WebUSBが利用できません。PixelのChromeでHTTPS版を開いてください。';return}
  working=true;update();
  try{
-  dev=await navigator.usb.requestDevice({filters:[{vendorId:0x2e8a}]});
-  await dev.open();if(!dev.configuration)await dev.selectConfiguration(1);
-  const ints=dev.configuration.interfaces;
-  const control=ints.find(i=>i.alternates.some(a=>a.interfaceClass===2&&a.interfaceSubclass===2));
-  const data=ints.find(i=>i.alternates.some(a=>a.interfaceClass===10&&a.endpoints.some(e=>e.direction==='in'&&e.type==='bulk')&&a.endpoints.some(e=>e.direction==='out'&&e.type==='bulk')));
-  if(!control||!data)throw Error('CDCシリアルがありません。通常のMicroPythonを確認してください。');
-  const ca=control.alternates.find(a=>a.interfaceClass===2&&a.interfaceSubclass===2);
-  const da=data.alternates.find(a=>a.interfaceClass===10&&a.endpoints.some(e=>e.direction==='in'&&e.type==='bulk')&&a.endpoints.some(e=>e.direction==='out'&&e.type==='bulk'));
-  comm=control.interfaceNumber;
-  await dev.claimInterface(comm);if(control.alternate.alternateSetting!==ca.alternateSetting)await dev.selectAlternateInterface(comm,ca.alternateSetting);
-  await dev.claimInterface(data.interfaceNumber);if(data.alternate.alternateSetting!==da.alternateSetting)await dev.selectAlternateInterface(data.interfaceNumber,da.alternateSetting);
-  epIn=da.endpoints.find(e=>e.direction==='in'&&e.type==='bulk').endpointNumber;epOut=da.endpoints.find(e=>e.direction==='out'&&e.type==='bulk').endpointNumber;
-  let r=await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:comm},new Uint8Array([0,194,1,0,0,0,8]));
-  if(r.status!=='ok')throw Error('CDC line coding: '+r.status);
-  r=await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:3,index:comm});if(r.status!=='ok')throw Error('CDC DTR: '+r.status);
+  const d=await navigator.usb.requestDevice({filters:[{vendorId:0x2e8a}]});
+  dev=d;
+  await openWithRetry(d);
   live=true;ready=false;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;epoch++;partial='';queue=Promise.resolve();
   $('status').textContent='確認中';$('warning').textContent='Picoプログラムの応答を待っています。';
-  readLoop(dev,epoch);send('HELLO');
+  readLoop(d,epoch);send('HELLO');
   const e=epoch;setTimeout(()=>{if(live&&e===epoch&&!ready)$('warning').textContent='USBは開きましたがPicoの応答がありません。指定のmain.pyを保存し再起動してください。'},3000);
- }catch(e){await lost('接続失敗: '+e.message);log(String(e));}
+ }catch(e){
+  let msg='接続失敗: '+e.message;
+  if(e.claimFailed)msg+=' / 別のタブ・USBアプリを閉じ、USBを抜いて挿し直してください。';
+  await lost(msg);log(String(e));
+ }
  finally{working=false;update();}
 };
 $('approve').onchange=update;
@@ -126,9 +172,9 @@ document.querySelectorAll('[data-cmd]').forEach(b=>b.onclick=()=>{
 });
 function stop(){ $('approve').checked=false; if(live)send('STOP');update();}
 $('stop').onclick=stop;
-$('disconnect').onclick=async()=>{stop();await Promise.race([queue,new Promise(r=>setTimeout(r,200))]);await lost('切断しました。');};
+$('disconnect').onclick=async()=>{if(working||closing||!dev)return;working=true;stop();update();try{await Promise.race([queue,delay(200)]);await lost('切断しました。');}finally{working=false;update();}};
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
-window.addEventListener('pagehide',stop);
+window.addEventListener('pagehide',()=>{const d=dev;stop();if(d)Promise.race([queue,delay(100)]).finally(()=>{if(dev===d)lost('ページを閉じました。');});});
 if(navigator.usb)navigator.usb.addEventListener('disconnect',e=>{if(e.device===dev)lost('USBが抜けました。');});
 
 function drawFace(){
