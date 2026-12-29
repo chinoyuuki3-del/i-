@@ -15,10 +15,18 @@
 .bubble.error{background:#423431;color:#ffd28a}
 textarea{width:100%;resize:vertical;min-height:74px;background:#0d1d23;color:#e0edf0;font:inherit;border:1px solid #39555c;border-radius:12px;padding:10px;margin:10px 0 8px}
 .ai-note{font-size:12px;margin-bottom:0}#ai-state{font-size:12px;color:#a1b9bf}#read-aloud{flex:0 0 auto}
+.camera-view{position:relative;aspect-ratio:4/3;background:#07191c;border:1px solid #345b63;border-radius:14px;overflow:hidden;display:grid;place-items:center;margin:10px 0}
+.camera-view video{width:100%;height:100%;object-fit:contain;background:#07191c}
+.camera-view video[hidden],.camera-view p[hidden]{display:none}
+.camera-view p{padding:15px;text-align:center;font-size:14px}
+.camera-tools{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.camera-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin:8px 0;color:#b9f6e2;font-size:13px}
+.camera-meta span{background:#0d1d23;border:1px solid #29434c;border-radius:8px;padding:5px 8px}
 @media(prefers-reduced-motion:reduce){#face{filter:none}}
 </style>
 <main><header><div><small>AF-WALKER / PIXEL USB</small><h1>AF-WALKER AI</h1></div><span class="status" id="status">未接続</span></header>
 <section class="hero"><div class="face-frame"><canvas id="face" width="32" height="16" role="img" aria-label="ロボットの状態を表示するドット絵"></canvas></div><div id="face-state">待機中</div><p id="face-detail">USB接続を待っています</p></section>
+<section id="camera-panel"><h2>ロボットの目 <small>スマホカメラ</small></h2><div class="camera-view"><video id="robot-camera" autoplay muted playsinline hidden aria-label="スマホのライブ映像"></video><p id="camera-placeholder">カメラを起動すると、ここに映像が表示されます。</p></div><div class="camera-meta"><span id="camera-status" role="status">カメラ停止中</span><span id="camera-scene">明るさ・動き：—</span></div><div class="camera-tools"><button id="camera-start" class="primary">カメラ起動</button><button id="camera-switch" disabled>前・背面切替</button><button id="camera-photo" disabled>写真を保存</button><button id="camera-stop" disabled>カメラ停止</button></div><p class="ai-note">映像はスマホ内だけで表示・解析します。音声は取得せず、AIやサーバーにも映像を送信しません。カメラは距離センサーの代わりにはなりません。</p></section>
 <section><div class="row"><button class="primary" id="connect">USB 接続</button><button id="disconnect" disabled>切断</button></div><p id="warning">USBデータ通信対応ケーブルでPicoを接続してください。</p></section>
 <section><h2>前方の距離</h2><div class="metric" id="distance">—</div><p id="last-distance" style="font-size:13px;margin:0 0 4px"></p><small id="motion">停止中</small></section>
 <section><h2>移動</h2><label><input type="checkbox" id="approve">床の上で周囲・後方・ケーブルに問題がなく、すぐ停止できることを確認した</label>
@@ -31,6 +39,7 @@ const $ = id=>document.getElementById(id);
 const enc=new TextEncoder(), dec=new TextDecoder();
 let dev=null, ready=false, epIn,epOut,comm,live=false,working=false,dist=-1,lastDist=0,mode='STOP',queue=Promise.resolve(),partial='',epoch=0,pingPending=false;
 let lastGoodDist=-1,lastGoodAt=0,misses=0,closing=false;
+let cameraStream=null,cameraBusy=false,cameraFacing='environment',cameraEpoch=0,lastGray=null;
 let aiBusy=false, aiSpeaking=false, lastAnswer='', aiHistory=[], sdkPromise=null, aiFault=false;
 function log(s){const el=$('log');el.textContent=(el.textContent+s+'\n').slice(-4000);el.scrollTop=el.scrollHeight}
 function sensorState(t=Date.now()){
@@ -54,6 +63,7 @@ function update(){
   $('stop').disabled=!live;
   $('ask').disabled=aiBusy||working||mode!=='STOP'||!$('question').value.trim();
   $('ai-login').disabled=aiBusy||working||mode!=='STOP';
+  updateCameraButtons();
   drawFace();
 }
 function send(s){
@@ -173,10 +183,97 @@ document.querySelectorAll('[data-cmd]').forEach(b=>b.onclick=()=>{
 function stop(){ $('approve').checked=false; if(live)send('STOP');update();}
 $('stop').onclick=stop;
 $('disconnect').onclick=async()=>{if(working||closing||!dev)return;working=true;stop();update();try{await Promise.race([queue,delay(200)]);await lost('切断しました。');}finally{working=false;update();}};
-document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
-window.addEventListener('pagehide',()=>{const d=dev;stop();if(d)Promise.race([queue,delay(100)]).finally(()=>{if(dev===d)lost('ページを閉じました。');});});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){stop();stopCamera('画面を離れたため停止');}});
+window.addEventListener('pagehide',()=>{stopCamera();const d=dev;stop();if(d)Promise.race([queue,delay(100)]).finally(()=>{if(dev===d)lost('ページを閉じました。');});});
 if(navigator.usb)navigator.usb.addEventListener('disconnect',e=>{if(e.device===dev)lost('USBが抜けました。');});
 
+function updateCameraButtons(){
+ $('camera-start').disabled=cameraBusy||!!cameraStream;
+ $('camera-switch').disabled=cameraBusy||!cameraStream;
+ $('camera-stop').disabled=!cameraStream&&!cameraBusy;
+ $('camera-photo').disabled=cameraBusy||!cameraStream||$('robot-camera').readyState<2;
+}
+function stopCamera(message='カメラ停止中'){
+ cameraEpoch++;
+ const stream=cameraStream;
+ cameraStream=null;cameraBusy=false;lastGray=null;
+ if(stream)stream.getTracks().forEach(track=>track.stop());
+ const v=$('robot-camera');
+ v.pause();v.srcObject=null;v.hidden=true;
+ $('camera-placeholder').hidden=false;
+ $('camera-status').textContent=message;
+ $('camera-scene').textContent='明るさ・動き：—';
+ updateCameraButtons();
+}
+async function startCamera(facing){
+ if(!isSecureContext||!navigator.mediaDevices?.getUserMedia){
+  $('camera-status').textContent='カメラ非対応。HTTPSのChromeで開いてください。';return;
+ }
+ stopCamera();
+ const token=++cameraEpoch;
+ cameraBusy=true;cameraFacing=facing;
+ $('camera-status').textContent='カメラの許可を待っています…';updateCameraButtons();
+ try{
+  const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:facing},width:{ideal:640},height:{ideal:480},frameRate:{ideal:15,max:30}}});
+  if(token!==cameraEpoch||document.hidden){stream.getTracks().forEach(t=>t.stop());return;}
+  cameraStream=stream;
+  const track=stream.getVideoTracks()[0];
+  if(!track)throw Error('映像トラックがありません');
+  cameraFacing=track.getSettings().facingMode||facing;
+  track.addEventListener('ended',()=>{if(cameraStream===stream)stopCamera('カメラ接続が終了しました');});
+  const v=$('robot-camera');
+  v.srcObject=stream;v.hidden=false;$('camera-placeholder').hidden=true;
+  await v.play();
+  if(token!==cameraEpoch)return;
+  $('camera-status').textContent=(cameraFacing==='user'?'前面':'背面')+'カメラ稼働中';
+ }catch(e){
+  if(token!==cameraEpoch)return;
+  const msg=e.name==='NotAllowedError'?'カメラの許可がありません':e.name==='NotReadableError'?'カメラが別のアプリで使用中の可能性':e.name==='NotFoundError'?'カメラが見つかりません':'カメラ起動失敗: '+e.message;
+  stopCamera(msg);
+ }finally{if(token===cameraEpoch){cameraBusy=false;updateCameraButtons();}}
+}
+$('camera-start').onclick=()=>startCamera('environment');
+$('camera-switch').onclick=()=>{if(cameraStream&&!cameraBusy)startCamera(cameraFacing==='user'?'environment':'user');};
+$('camera-stop').onclick=()=>stopCamera();
+$('robot-camera').addEventListener('loadeddata',updateCameraButtons);
+$('camera-photo').onclick=()=>{
+ const v=$('robot-camera');
+ if(!cameraStream||v.readyState<2||!v.videoWidth||!v.videoHeight)return;
+ const c=document.createElement('canvas'),scale=Math.min(1,1280/Math.max(v.videoWidth,v.videoHeight));
+ c.width=Math.max(1,Math.round(v.videoWidth*scale));c.height=Math.max(1,Math.round(v.videoHeight*scale));
+ const ctx=c.getContext('2d');if(!ctx)return;
+ ctx.drawImage(v,0,0,c.width,c.height);
+ c.toBlob(blob=>{
+  if(!blob)return;
+  const url=URL.createObjectURL(blob),a=document.createElement('a');
+  a.href=url;a.download='AF-WALKER-'+new Date().toISOString().replace(/[:.]/g,'-')+'.jpg';
+  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
+ },'image/jpeg',0.85);
+};
+const sceneCanvas=document.createElement('canvas');sceneCanvas.width=32;sceneCanvas.height=24;
+const sceneCtx=sceneCanvas.getContext('2d',{willReadFrequently:true});
+function analyzeScene(rgba){
+ const pixels=rgba.length/4,gray=new Uint8Array(pixels);
+ let sum=0,changed=0;
+ for(let i=0;i<pixels;i++){
+  const p=i*4,g=Math.round(.299*rgba[p]+.587*rgba[p+1]+.114*rgba[p+2]);
+  gray[i]=g;sum+=g;if(lastGray&&lastGray.length===pixels&&Math.abs(g-lastGray[i])>22)changed++;
+ }
+ const average=pixels?sum/pixels:0;
+ const motion=!!lastGray&&pixels>0&&changed/pixels>=.18;
+ lastGray=gray;
+ return {light:average<55?'暗い':average>175?'明るい':'普通',motion};
+}
+function sampleCamera(){
+ const v=$('robot-camera');
+ if(!cameraStream||!sceneCtx||v.readyState<2||!v.videoWidth)return;
+ try{
+  sceneCtx.drawImage(v,0,0,32,24);
+  const result=analyzeScene(sceneCtx.getImageData(0,0,32,24).data);
+  $('camera-scene').textContent='明るさ：'+result.light+' / '+(result.motion?'映像の変化あり':'映像の変化少');
+ }catch(e){$('camera-scene').textContent='映像解析できません';}
+}
+setInterval(sampleCamera,350);
 function drawFace(){
  const c=$('face'), ctx=c.getContext('2d'), t=Date.now();
  let state='idle',title='待機中',detail='USB接続を待っています';
@@ -187,10 +284,11 @@ function drawFace(){
  else if(live&&ready){
   const sensor=sensorState(t);
   if(sensor==='retry'){state='think';title='再測定中';detail='距離を再確認しています / 移動不可';}
-  else if(sensor!=='valid'){state='warn';title='測距不可';detail='センサー未接続・測距失敗';}
+  else if(sensor!=='valid'){state='idle';title=cameraStream?'カメラ稼働中':'停止中';detail='測距不可 / 移動できません';}
   else if(dist<25){state='warn';title='障害物を検知';detail=dist+' cm / 自動前進停止';}
   else {state='ready';title='接続済み・停止中';detail=dist+' cm / 操作できます';}
  }else if(working||live){state='think';title='接続を確認中';detail='Picoの応答を待っています';}
+ else if(cameraStream){state='ready';title='カメラ稼働中';detail='USB未接続・移動不可';}
  const ink=state==='warn'?'#ffcc84':state==='think'?'#a7c5ff':'#9af2d5';
  ctx.clearRect(0,0,32,16);ctx.fillStyle=ink;
  const rect=(x,y,w,h)=>ctx.fillRect(x,y,w,h);
@@ -238,7 +336,7 @@ $('ask').onclick=async()=>{
   }
   const status=live&&ready?'USB接続済み':'USB未接続';
   const range=dist>=0&&Date.now()-lastDist<800?dist+' cm':'測距できない／不明';
-  const prompt='あなたはAF-WALKERという小型工作ロボットの技術サポート用AIです。日本語で短く親切に答えてください。センサー情報は参考値で、人の識別や周囲の安全を保証できません。モーター操作や実行はできません。危険な操作、不明な配線、個人情報の収集はしないでください。移動を求められても操作画面の安全確認と手動操作を案内してください。';
+  const prompt='あなたはAF-WALKERという小型工作ロボットの技術サポート用AIです。日本語で短く親切に答えてください。相手をばかにしたり、暴言やあだ名で呼んだりしないでください。センサー情報は参考値で、人の識別や周囲の安全を保証できません。モーター操作や実行はできません。危険な操作、不明な配線、個人情報の収集はしないでください。移動を求められても操作画面の安全確認と手動操作を案内してください。';
   const messages=[{role:'system',content:prompt},...aiHistory.slice(-4),{role:'user',content:'現在の状態: '+status+' / 前方距離: '+range+'。質問: '+question}];
   const response=await sdk.ai.chat(messages,{model:'gemini-2.5-flash',max_tokens:400});
   const answer=answerText(response).trim();if(!answer)throw Error('AIの回答が空でした');
