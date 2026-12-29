@@ -27,7 +27,7 @@ textarea{width:100%;resize:vertical;min-height:74px;background:#0d1d23;color:#e0
 <main><header><div><small>AF-WALKER / PIXEL USB</small><h1>AF-WALKER AI</h1></div><span class="status" id="status">未接続</span></header>
 <section class="hero"><div class="face-frame"><canvas id="face" width="32" height="16" role="img" aria-label="ロボットの状態を表示するドット絵"></canvas></div><div id="face-state">待機中</div><p id="face-detail">USB接続を待っています</p></section>
 <section id="camera-panel"><h2>ロボットの目 <small>スマホカメラ</small></h2><div class="camera-view"><video id="robot-camera" autoplay muted playsinline hidden aria-label="スマホのライブ映像"></video><p id="camera-placeholder">カメラを起動すると、ここに映像が表示されます。</p></div><div class="camera-meta"><span id="camera-status" role="status">カメラ停止中</span><span id="camera-scene">明るさ・動き：—</span></div><div class="camera-tools"><button id="camera-start" class="primary">カメラ起動</button><button id="camera-switch" disabled>前・背面切替</button><button id="camera-photo" disabled>写真を保存</button><button id="camera-stop" disabled>カメラ停止</button></div><p class="ai-note">映像はスマホ内だけで表示・解析します。音声は取得せず、AIやサーバーにも映像を送信しません。カメラは距離センサーの代わりにはなりません。</p></section>
-<section><div class="row"><button class="primary" id="connect">USB 接続</button><button id="disconnect" disabled>切断</button></div><p id="warning">USBデータ通信対応ケーブルでPicoを接続してください。</p></section>
+<section><div class="camera-tools"><button class="primary" id="pc-connect">PC接続（COM）</button><button id="connect">スマホ接続（USB）</button></div><button class="wide" id="disconnect" style="margin-top:8px" disabled>切断</button><p id="warning">PCはChrome / EdgeでCOM接続、スマホはWebUSBを選択。Thonnyは接続前に閉じてください。</p></section>
 <section><h2>前方の距離</h2><div class="metric" id="distance">—</div><p id="last-distance" style="font-size:13px;margin:0 0 4px"></p><small id="motion">停止中</small></section>
 <section><h2>移動</h2><label><input type="checkbox" id="approve">床の上で周囲・後方・ケーブルに問題がなく、すぐ停止できることを確認した</label>
 <div class="pad"><span></span><button data-cmd="F">↑ 前</button><span></span><button data-cmd="L">← 左</button><button class="stop" id="stop">STOP</button><button data-cmd="R">右 →</button><span></span><button data-cmd="B">↓ 後</button><span></span></div><button class="primary wide" data-cmd="AUTO">自動前進（最大30秒）</button><p>手動は1回ずつ。距離を取得できない間は移動不可。前進は25cm未満・測距失敗・通信切断で停止します。障害物の回避旋回は行いません。</p></section>
@@ -39,6 +39,7 @@ const $ = id=>document.getElementById(id);
 const enc=new TextEncoder(), dec=new TextDecoder();
 let dev=null, ready=false, epIn,epOut,comm,live=false,working=false,dist=-1,lastDist=0,mode='STOP',queue=Promise.resolve(),partial='',epoch=0,pingPending=false;
 let lastGoodDist=-1,lastGoodAt=0,misses=0,closing=false;
+let transport=null,serialIo=null;
 let cameraStream=null,cameraBusy=false,cameraFacing='environment',cameraEpoch=0,lastGray=null;
 let aiBusy=false, aiSpeaking=false, lastAnswer='', aiHistory=[], sdkPromise=null, aiFault=false;
 function log(s){const el=$('log');el.textContent=(el.textContent+s+'\n').slice(-4000);el.scrollTop=el.scrollHeight}
@@ -59,7 +60,8 @@ function update(){
   renderDistance();
   document.querySelectorAll('[data-cmd]').forEach(b=>b.disabled=aiBusy||!live||!ready||!$('approve').checked||mode!=='STOP'||!valid||(['AUTO','F'].includes(b.dataset.cmd)&&dist<25));
   $('disconnect').disabled=!dev||working||closing;
-  $('connect').disabled=working||closing||!!dev||aiBusy;
+  $('connect').disabled=working||closing||!!dev||aiBusy||!navigator.usb;
+  $('pc-connect').disabled=working||closing||!!dev||aiBusy||!navigator.serial;
   $('stop').disabled=!live;
   $('ask').disabled=aiBusy||working||mode!=='STOP'||!$('question').value.trim();
   $('ai-login').disabled=aiBusy||working||mode!=='STOP';
@@ -67,18 +69,25 @@ function update(){
   drawFace();
 }
 function send(s){
- const d=dev, e=epoch;
+ const d=dev, e=epoch, kind=transport, io=serialIo;
  queue=queue.catch(()=>{}).then(async()=>{
-  if(!d||!live||epoch!==e) return;
-  const r=await d.transferOut(epOut,enc.encode(s+'\n'));
-  if(r.status!=='ok') throw Error('USB送信失敗: '+r.status);
+  if(!d||dev!==d||!live||epoch!==e) return;
+  const bytes=enc.encode(s+'\n');
+  if(kind==='serial'){
+   if(!d.writable||!io)throw Error('COMポートが閉じています');
+   const writer=d.writable.getWriter();io.writer=writer;
+   try{await writer.write(bytes);}finally{io.writer=null;writer.releaseLock();}
+  }else{
+   const r=await d.transferOut(epOut,bytes);
+   if(r.status!=='ok') throw Error('USB送信失敗: '+r.status);
+  }
   if(s!=='PING')log('TX '+s);
- }).catch(e=>{log(String(e));if(d===dev&&live)lost('USB送信失敗');});
+ }).catch(err=>{log(String(err));if(d===dev&&live&&epoch===e)lost('通信送信失敗');});
  return queue;
 }
 function receive(s){
  if(!s.startsWith('DIST '))log('RX '+s);
- if(s==='READY AF-WALKER PIXEL 1'){ready=true;$('status').textContent='Pico接続済み';$('warning').textContent='通信OK。安全確認後に操作してください。';}
+ if(s==='READY AF-WALKER PIXEL 1'){ready=true;$('status').textContent=transport==='serial'?'Pico接続済み（COM）':'Pico接続済み（USB）';$('warning').textContent='通信OK。安全確認後に操作してください。';}
  else if(s.startsWith('DIST ')){
   const value=Number(s.slice(5).trim());
   dist=Number.isFinite(value)&&value>=2&&value<=400?value:-1;
@@ -89,14 +98,32 @@ function receive(s){
  else if(s.startsWith('STATE ')){mode=s.split(' ')[1];$('motion').textContent=mode==='STOP'?'停止中':mode==='AUTO'?'自動前進中':'移動中';}
  update();
 }
+function processBytes(bytes){
+ partial+=dec.decode(bytes,{stream:true});
+ let lines=partial.split(/\r?\n/);partial=lines.pop();if(partial.length>4096)partial='';
+ lines.forEach(s=>receive(s.trim()));
+}
+async function readCom(d,e,io){
+ let error=null;
+ try{
+  if(!d.readable)throw Error('COM受信ポートがありません');
+  const reader=d.readable.getReader();io.reader=reader;
+  try{
+   while(live&&dev===d&&epoch===e){
+    const {value,done}=await reader.read();
+    if(done||!live||dev!==d||epoch!==e)break;
+    if(value)processBytes(value);
+   }
+  }finally{io.reader=null;reader.releaseLock();}
+ }catch(err){error=err;}
+ if(live&&dev===d&&epoch===e)lost(error?'COM受信失敗: '+error.message:'COM接続が切断されました。');
+}
 async function readLoop(d,e){
  try{while(live&&dev===d&&epoch===e){
   const r=await d.transferIn(epIn,64);
   if(!live||dev!==d||epoch!==e)break;
   if(r.status!=='ok')throw Error(r.status);
-  partial+=dec.decode(r.data,{stream:true});
-  let lines=partial.split(/\r?\n/);partial=lines.pop();if(partial.length>4096)partial='';
-  lines.forEach(s=>receive(s.trim()));
+  processBytes(r.data);
  }}catch(err){if(live&&dev===d&&epoch===e)lost('USB受信失敗: '+err);}
 }
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -107,14 +134,22 @@ async function closeUsb(d){
   await d.close();
  }
 }
+async function closeCom(d,io){
+ if(!d)return;
+ if(io?.reader)try{await io.reader.cancel();}catch{}
+ if(io?.readTask)await io.readTask.catch(()=>{});
+ if(io?.writer)try{await io.writer.abort();}catch{}
+ await queue.catch(()=>{});
+ if(d.readable||d.writable)await d.close();
+}
 async function lost(msg){
- const d=dev;
+ const d=dev,kind=transport,io=serialIo;
  if(!d&&closing)return;
- live=false;ready=false;dev=null;epoch++;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;$('approve').checked=false;
+ live=false;ready=false;dev=null;transport=null;serialIo=null;epoch++;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;$('approve').checked=false;
  closing=!!d;
  $('status').textContent='未接続';$('distance').textContent='—';$('motion').textContent='通信停止';$('warning').textContent=msg;update();
- try{await closeUsb(d);}
- catch(e){log('USB解放失敗: '+e.message);$('warning').textContent=msg+' / USBを抜いて挿し直してください。';}
+ try{if(kind==='serial')await closeCom(d,io);else await closeUsb(d);}
+ catch(e){log('通信解放失敗: '+e.message);$('warning').textContent=msg+' / USBを抜いて挿し直してください。';}
  finally{closing=false;update();}
 }
 async function claimPort(d,n,label){
@@ -157,18 +192,43 @@ async function openWithRetry(d){
   }
  }
 }
+function startConnection(d,kind){
+ live=true;ready=false;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;epoch++;partial='';dec.decode();queue=Promise.resolve();pingPending=false;
+ $('status').textContent=kind==='serial'?'COM確認中':'USB確認中';
+ $('warning').textContent='Picoプログラムの応答を待っています。';
+ if(kind==='serial')serialIo.readTask=readCom(d,epoch,serialIo);
+ else readLoop(d,epoch);
+ send('HELLO');
+ const e=epoch;
+ setTimeout(()=>{if(live&&e===epoch&&!ready)$('warning').textContent='接続しましたがPicoの応答がありません。main.pyの保存と再起動を確認してください。';},3000);
+}
+$('pc-connect').onclick=async()=>{
+ if(working||closing||dev)return;
+ if(!isSecureContext||!navigator.serial){$('warning').textContent='PC版ChromeまたはEdge（HTTPS）で開いてください。';return}
+ working=true;update();
+ try{
+  const port=await navigator.serial.requestPort({filters:[{usbVendorId:0x2e8a}]});
+  dev=port;transport='serial';serialIo={reader:null,writer:null,readTask:null};
+  await port.open({baudRate:115200,dataBits:8,stopBits:1,parity:'none',flowControl:'none'});
+  if(dev!==port)throw Error('COM接続が中断されました。');
+  if(port.setSignals)try{await port.setSignals({dataTerminalReady:true,requestToSend:true});}catch(e){log('COM信号設定: '+e.message);}
+  if(dev!==port)throw Error('COM接続が中断されました。');
+  log('COMポートを開きました (115200 bps)');
+  startConnection(port,'serial');
+ }catch(e){
+  await lost('PC接続失敗: '+e.message+' / ThonnyなどCOMを使用するアプリを閉じてください。');
+  log(String(e));
+ }finally{working=false;update();}
+};
 $('connect').onclick=async()=>{
  if(working||closing||dev)return;
  if(!isSecureContext||!navigator.usb){$('warning').textContent='WebUSBが利用できません。PixelのChromeでHTTPS版を開いてください。';return}
  working=true;update();
  try{
   const d=await navigator.usb.requestDevice({filters:[{vendorId:0x2e8a}]});
-  dev=d;
+  dev=d;transport='usb';
   await openWithRetry(d);
-  live=true;ready=false;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;epoch++;partial='';queue=Promise.resolve();
-  $('status').textContent='確認中';$('warning').textContent='Picoプログラムの応答を待っています。';
-  readLoop(d,epoch);send('HELLO');
-  const e=epoch;setTimeout(()=>{if(live&&e===epoch&&!ready)$('warning').textContent='USBは開きましたがPicoの応答がありません。指定のmain.pyを保存し再起動してください。'},3000);
+  startConnection(d,'usb');
  }catch(e){
   let msg='接続失敗: '+e.message;
   if(e.claimFailed)msg+=' / 別のタブ・USBアプリを閉じ、USBを抜いて挿し直してください。';
@@ -186,6 +246,7 @@ $('disconnect').onclick=async()=>{if(working||closing||!dev)return;working=true;
 document.addEventListener('visibilitychange',()=>{if(document.hidden){stop();stopCamera('画面を離れたため停止');}});
 window.addEventListener('pagehide',()=>{stopCamera();const d=dev;stop();if(d)Promise.race([queue,delay(100)]).finally(()=>{if(dev===d)lost('ページを閉じました。');});});
 if(navigator.usb)navigator.usb.addEventListener('disconnect',e=>{if(e.device===dev)lost('USBが抜けました。');});
+if(navigator.serial)navigator.serial.addEventListener('disconnect',e=>{if(transport==='serial'&&(e.target===dev||e.port===dev))lost('COMポートが切断されました。');});
 
 function updateCameraButtons(){
  $('camera-start').disabled=cameraBusy||!!cameraStream;
