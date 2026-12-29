@@ -20,9 +20,9 @@ textarea{width:100%;resize:vertical;min-height:74px;background:#0d1d23;color:#e0
 <main><header><div><small>AF-WALKER / PIXEL USB</small><h1>AF-WALKER AI</h1></div><span class="status" id="status">未接続</span></header>
 <section class="hero"><div class="face-frame"><canvas id="face" width="32" height="16" role="img" aria-label="ロボットの状態を表示するドット絵"></canvas></div><div id="face-state">待機中</div><p id="face-detail">USB接続を待っています</p></section>
 <section><div class="row"><button class="primary" id="connect">USB 接続</button><button id="disconnect" disabled>切断</button></div><p id="warning">USBデータ通信対応ケーブルでPicoを接続してください。</p></section>
-<section><h2>前方の距離</h2><div class="metric" id="distance">—</div><small id="motion">停止中</small></section>
+<section><h2>前方の距離</h2><div class="metric" id="distance">—</div><p id="last-distance" style="font-size:13px;margin:0 0 4px"></p><small id="motion">停止中</small></section>
 <section><h2>移動</h2><label><input type="checkbox" id="approve">床の上で周囲・後方・ケーブルに問題がなく、すぐ停止できることを確認した</label>
-<div class="pad"><span></span><button data-cmd="F">↑ 前</button><span></span><button data-cmd="L">← 左</button><button class="stop" id="stop">STOP</button><button data-cmd="R">右 →</button><span></span><button data-cmd="B">↓ 後</button><span></span></div><button class="primary wide" data-cmd="AUTO">自動前進（最大30秒）</button><p>手動は1回ずつ。自動は超音波センサー必須、25cm未満・測距失敗・通信切断で停止します。障害物の回避旋回は行いません。</p></section>
+<div class="pad"><span></span><button data-cmd="F">↑ 前</button><span></span><button data-cmd="L">← 左</button><button class="stop" id="stop">STOP</button><button data-cmd="R">右 →</button><span></span><button data-cmd="B">↓ 後</button><span></span></div><button class="primary wide" data-cmd="AUTO">自動前進（最大30秒）</button><p>手動は1回ずつ。距離を取得できない間は移動不可。前進は25cm未満・測距失敗・通信切断で停止します。障害物の回避旋回は行いません。</p></section>
 <section id="ai-panel"><h2>AIチャット <small>Gemini / Puter.js</small></h2><div class="chat" id="chat" aria-live="polite"><div class="bubble">質問を入力するとオンラインAIに送信できます。USB接続なしでも使えます。</div></div><textarea id="question" maxlength="1000" placeholder="質問やロボットの相談を入力" aria-label="AIへの質問"></textarea><div class="row"><button class="primary" id="ask">AIに質問</button><button id="read-aloud" disabled>読み上げ</button></div><button class="wide" id="ai-login" hidden>AIログイン</button><p id="ai-state" role="status">待機中・AI通信なし</p><p class="ai-note">送信時だけPuter経由でGeminiに質問と現在の接続・距離状態を送ります。ログインや利用上限がある場合があります。料金や支払いを要求されたら中止してください。AIは移動命令を実行しません。</p></section>
 <section><h2>USB通信ログ</h2><pre id="log"></pre></section></main>
 <script>
@@ -30,11 +30,25 @@ textarea{width:100%;resize:vertical;min-height:74px;background:#0d1d23;color:#e0
 const $ = id=>document.getElementById(id);
 const enc=new TextEncoder(), dec=new TextDecoder();
 let dev=null, ready=false, epIn,epOut,comm,live=false,working=false,dist=-1,lastDist=0,mode='STOP',queue=Promise.resolve(),partial='',epoch=0,pingPending=false;
+let lastGoodDist=-1,lastGoodAt=0,misses=0;
 let aiBusy=false, aiSpeaking=false, lastAnswer='', aiHistory=[], sdkPromise=null, aiFault=false;
 function log(s){const el=$('log');el.textContent=(el.textContent+s+'\n').slice(-4000);el.scrollTop=el.scrollHeight}
+function sensorState(t=Date.now()){
+  if(!live||!ready)return 'offline';
+  if(Number.isFinite(dist)&&dist>=2&&t-lastDist<800)return 'valid';
+  if(lastGoodDist>=2&&t-lastGoodAt<800&&misses<3)return 'retry';
+  if(lastGoodDist<2&&misses<3&&lastDist&&t-lastDist<800)return 'retry';
+  return 'unavailable';
+}
+function renderDistance(){
+  const state=sensorState();
+  $('distance').textContent=state==='valid'?dist+' cm':state==='retry'?'再測定中…':state==='unavailable'?'測距不可':'—';
+  $('last-distance').textContent=state==='retry'&&lastGoodDist>=2?'前回の測定: '+lastGoodDist+' cm（現在の距離は不明）':state==='unavailable'?'センサーを確認してください。':'';
+}
 function update(){
-  const valid=dist>=25 && Date.now()-lastDist<800;
-  document.querySelectorAll('[data-cmd]').forEach(b=>b.disabled=aiBusy||!live||!ready||!$('approve').checked||mode!=='STOP'||(b.dataset.cmd==='AUTO'&&!valid));
+  const valid=sensorState()==='valid';
+  renderDistance();
+  document.querySelectorAll('[data-cmd]').forEach(b=>b.disabled=aiBusy||!live||!ready||!$('approve').checked||mode!=='STOP'||!valid||(['AUTO','F'].includes(b.dataset.cmd)&&dist<25));
   $('disconnect').disabled=!dev;
   $('connect').disabled=working||!!dev||aiBusy;
   $('stop').disabled=!live;
@@ -55,7 +69,13 @@ function send(s){
 function receive(s){
  if(!s.startsWith('DIST '))log('RX '+s);
  if(s==='READY AF-WALKER PIXEL 1'){ready=true;$('status').textContent='Pico接続済み';$('warning').textContent='通信OK。安全確認後に操作してください。';}
- else if(s.startsWith('DIST ')){dist=Number(s.slice(5));lastDist=Date.now();$('distance').textContent=Number.isFinite(dist)&&dist>=0?dist+' cm':'測距不可';}
+ else if(s.startsWith('DIST ')){
+  const value=Number(s.slice(5).trim());
+  dist=Number.isFinite(value)&&value>=2&&value<=400?value:-1;
+  lastDist=Date.now();
+  if(dist>=2){lastGoodDist=dist;lastGoodAt=lastDist;misses=0;}
+  else {misses++;if(misses===1&&mode!=='STOP')stop();}
+ }
  else if(s.startsWith('STATE ')){mode=s.split(' ')[1];$('motion').textContent=mode==='STOP'?'停止中':mode==='AUTO'?'自動前進中':'移動中';}
  update();
 }
@@ -70,7 +90,7 @@ async function readLoop(d,e){
  }}catch(err){if(live&&dev===d&&epoch===e)lost('USB受信失敗: '+err);}
 }
 async function lost(msg){
- const d=dev;live=false;ready=false;dev=null;epoch++;mode='STOP';dist=-1;lastDist=0;$('approve').checked=false;
+ const d=dev;live=false;ready=false;dev=null;epoch++;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;$('approve').checked=false;
  $('status').textContent='未接続';$('distance').textContent='—';$('motion').textContent='通信停止';$('warning').textContent=msg;update();
  if(d)try{await d.close()}catch{}
 }
@@ -93,7 +113,7 @@ $('connect').onclick=async()=>{
   let r=await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:comm},new Uint8Array([0,194,1,0,0,0,8]));
   if(r.status!=='ok')throw Error('CDC line coding: '+r.status);
   r=await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:3,index:comm});if(r.status!=='ok')throw Error('CDC DTR: '+r.status);
-  live=true;ready=false;mode='STOP';epoch++;partial='';queue=Promise.resolve();
+  live=true;ready=false;mode='STOP';dist=-1;lastDist=0;lastGoodDist=-1;lastGoodAt=0;misses=0;epoch++;partial='';queue=Promise.resolve();
   $('status').textContent='確認中';$('warning').textContent='Picoプログラムの応答を待っています。';
   readLoop(dev,epoch);send('HELLO');
   const e=epoch;setTimeout(()=>{if(live&&e===epoch&&!ready)$('warning').textContent='USBは開きましたがPicoの応答がありません。指定のmain.pyを保存し再起動してください。'},3000);
@@ -119,7 +139,9 @@ function drawFace(){
  else if(aiSpeaking){state='talk';title='読み上げ中';detail='音声出力';}
  else if(aiFault){state='warn';title='AI通信エラー';detail='AIチャットの表示を確認してください';}
  else if(live&&ready){
-  if(dist<0||t-lastDist>=800){state='warn';title='測距不可';detail='センサー未接続・測距失敗';}
+  const sensor=sensorState(t);
+  if(sensor==='retry'){state='think';title='再測定中';detail='距離を再確認しています / 移動不可';}
+  else if(sensor!=='valid'){state='warn';title='測距不可';detail='センサー未接続・測距失敗';}
   else if(dist<25){state='warn';title='障害物を検知';detail=dist+' cm / 自動前進停止';}
   else {state='ready';title='接続済み・停止中';detail=dist+' cm / 操作できます';}
  }else if(working||live){state='think';title='接続を確認中';detail='Picoの応答を待っています';}
